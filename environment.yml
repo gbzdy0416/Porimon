@@ -1,0 +1,14 @@
+# Conda env for local LLM + PokeLLMon GPT path (no PyTorch).
+# From project root:
+#   conda env create -f environment.yml
+#   conda activate thesisproject
+# Update deps after editing requirements.txt:
+#   conda env update -f environment.yml --prune
+name: thesisproject
+channels:
+  - conda-forge
+dependencies:
+  - python=3.13
+  - pip
+  - pip:
+      - -r requirements.txt

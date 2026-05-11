@@ -1,0 +1,17 @@
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+.battle_log/
+
+# secrets (never commit API keys)
+.env
+.env.*
+!.env.example
+
+# IDE / OS
+.DS_Store
+.idea/
+
+# large local artifacts (adjust if you want these in git)
+*.gguf

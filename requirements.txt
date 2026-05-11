@@ -1,0 +1,11 @@
+# Pip deps (also installed by: conda env create -f environment.yml)
+# Minimal deps to run PokeLLMon GPTPlayer + local OpenAI-compatible server (llama-server)
+openai>=1.7.2
+hydra-core>=1.3
+omegaconf>=2.3.0
+numpy>=1.26
+tqdm>=4.66
+orjson>=3.9
+requests>=2.31
+websockets>=12.0
+gymnasium>=0.29,<1.0

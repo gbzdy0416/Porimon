@@ -1,0 +1,13 @@
+# Alignment with PokeLLMon paper defaults (ICLR/ICML companion): Gen 8 Random Battle, IO, optional KAG.
+# Use with GPTPlayer action_format: paper_legacy (upstream prompts + move/switch JSON).
+# Model API is still YOUR choice (local llama-server vs OpenAI); parity is *protocol + prompts + format*, not GPT-4 weights.
+
+battle_format: gen8randombattle
+knowledge: true
+temperature: 0.7
+n_shot: 1
+T: 0
+reason_algo: io
+max_output_length: 256
+action_format: paper_legacy
+exp_name: baseline_paper
