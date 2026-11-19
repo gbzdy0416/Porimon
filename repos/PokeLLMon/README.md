@@ -38,6 +38,7 @@ export OPENAI_API_KEY=<your key>
 ```
 
 ### Local Battles
+
 ```sh
 python src/main.py # fill in your username and password for PokeLLMon
 ``` 

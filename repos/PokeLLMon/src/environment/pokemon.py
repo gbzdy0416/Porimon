@@ -497,19 +497,8 @@ class Pokemon:
                     [v for m, v in self.moves.items() if m.startswith("hiddenpower")][0]
                 )
             else:
-                assert {
-                    "copycat",
-                    "metronome",
-                    "mefirst",
-                    "mirrormove",
-                    "assist",
-                    "transform",
-                    "mimic",
-                }.intersection(self.moves), (
-                    f"Error with move {move}. Expected self.moves to contain copycat, "
-                    "metronome, mefirst, mirrormove, assist, transform or mimic. Got"
-                    f" {self.moves}"
-                )
+                # Showdown can legalize moves not yet in self.moves (Sleep Talk, Encore,
+                # Instruct, Metronome, Transform, illusion, etc.). Trust the request.
                 moves.append(Move(move, gen=self._data.gen))
         return moves
 

@@ -1,6 +1,10 @@
+import asyncio
 import json
 import os
 import random
+import sys
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
 from typing import List
 from src.environment.abstract_battle import AbstractBattle
 from src.environment.double_battle import DoubleBattle
@@ -12,10 +16,52 @@ from typing import Dict, List, Optional, Set, Union
 from src.environment.move import Move
 import time
 import json
-from openai import OpenAI
 from src.data.gen_data import GenData
 from src.data.normalize import to_id_str
 
+# 每回合 LLM 调用的 API 层重试退避（秒，未加抖动）：
+# 只对瞬时错误（429/5xx/连接/超时）重试；内容解析失败与 4xx 永久错误直接 fallback。
+_API_RETRY_DELAYS = (5.0, 15.0, 30.0)
+
+
+def _is_api_level_error(exc: Exception) -> bool:
+    """区分 API 层错误（可重试）与内容/解析层错误（应 fallback）。
+
+    分类规则与 scripts/agent_player.py 的 _is_transient_llm_error 保持一致：
+    状态码 408/409/425/429/5xx 或连接/超时类异常视为瞬时；其余 4xx 与
+    JSON 解析、属性错误等内容层问题视为不可重试。
+    """
+    status = getattr(exc, "status_code", None)
+    if isinstance(status, int):
+        if status in (408, 409, 425, 429) or status >= 500:
+            return True
+        if 400 <= status < 500:
+            return False
+    name = type(exc).__name__
+    return any(
+        k in name
+        for k in ("APIConnection", "APITimeout", "Timeout", "RateLimit", "InternalServer", "ServiceUnavailable")
+    )
+
+# ``choose_move`` (and the LLM call it makes) used to run synchronously inside
+# poke-env's single shared event loop thread (``POKE_LOOP``). A blocking HTTP
+# call there stalls *every* concurrent battle/matchup, not just this one, so
+# real parallelism collapsed to ~1 in-flight LLM call regardless of
+# ``--max-concurrent``. Offloading the blocking body to a worker thread lets
+# the event loop keep servicing other battles while this call is in flight.
+_CHOOSE_MOVE_THREAD_POOL: Optional[ThreadPoolExecutor] = None
+
+
+def _get_choose_move_thread_pool() -> ThreadPoolExecutor:
+    global _CHOOSE_MOVE_THREAD_POOL
+    if _CHOOSE_MOVE_THREAD_POOL is None:
+        max_workers = max(
+            1, int(os.environ.get("POKELLMON_CHOOSE_MOVE_MAX_WORKERS", "64"))
+        )
+        _CHOOSE_MOVE_THREAD_POOL = ThreadPoolExecutor(
+            max_workers=max_workers, thread_name_prefix="choose-move"
+        )
+    return _CHOOSE_MOVE_THREAD_POOL
 DEFAULT_BATTLE_SYSTEM_PROMPT = (
     "You are playing a Pokemon battle and the goal is to win.\n"
     "You choose turns by outputting a SINGLE JSON object with an integer field \"action\". "
@@ -29,48 +75,46 @@ SYSTEM_PROMPT = DEFAULT_BATTLE_SYSTEM_PROMPT
 PAPER_LEGACY_SYSTEM_PROMPT = "You are playing a Pokemon battle and the goal is to win\n"
 
 
+_PROMPT_FILE_CACHE: Dict[str, str] = {}
+
+
+def _cached_read_prompt(path: str) -> str:
+    """Module-level prompt file cache (shared across all GPTPlayer instances)."""
+    cached = _PROMPT_FILE_CACHE.get(path)
+    if cached is not None:
+        return cached
+    with open(path, "r") as f:
+        template = f.read()
+    _PROMPT_FILE_CACHE[path] = template
+    return template
+
+
 def prompt_template(reason_algo, n_shot=0, forced_switch=False):
     if forced_switch:
         if reason_algo == "io":
             if n_shot == 1:
-                with open("src/prompt/normal_forced_switch_1shot", "r") as f:
-                    template = f.read()
-                    return template
+                return _cached_read_prompt("src/prompt/normal_forced_switch_1shot")
             elif n_shot == 3:
-                with open("src/prompt/normal_forced_switch_3shot", "r") as f:
-                    template = f.read()
-                    return template
+                return _cached_read_prompt("src/prompt/normal_forced_switch_3shot")
         elif reason_algo == "cot":
             if n_shot == 1:
-                with open("src/prompt/cot_forced_switch_1shot", "r") as f:
-                    template = f.read()
-                    return template
+                return _cached_read_prompt("src/prompt/cot_forced_switch_1shot")
             elif n_shot == 3:
-                with open("src/prompt/cot_forced_switch_3shot", "r") as f:
-                    template = f.read()
-                    return template
+                return _cached_read_prompt("src/prompt/cot_forced_switch_3shot")
         else:
             raise ValueError("algorithm error.")
     else:
         if reason_algo == "io":
             if n_shot == 1:
-                with open("src/prompt/normal_act_1shot", "r") as f:
-                    template = f.read()
-                    return template
+                return _cached_read_prompt("src/prompt/normal_act_1shot")
             elif n_shot == 3:
-                with open("src/prompt/normal_act_3shot", "r") as f:
-                    template = f.read()
-                    return template
+                return _cached_read_prompt("src/prompt/normal_act_3shot")
 
         elif reason_algo == "cot":
             if n_shot == 1:
-                with open("src/prompt/cot_act_1shot", "r") as f:
-                    template = f.read()
-                    return template
+                return _cached_read_prompt("src/prompt/cot_act_1shot")
             elif n_shot == 3:
-                with open("src/prompt/cot_act_3shot", "r") as f:
-                    template = f.read()
-                    return template
+                return _cached_read_prompt("src/prompt/cot_act_3shot")
         else:
             raise ValueError("algorithm error.")
 
@@ -182,6 +226,20 @@ def move_type_damage_wraper(pokemon, defense_chart, attack_chart, constraint_typ
     return move_type_damage_prompt
 
 
+def _ensure_llm_api():
+    """Import thesis ``llm_api`` (scripts/ on sys.path when run from pool or smoke tests)."""
+    try:
+        from llm_api import chat_completion
+        return chat_completion
+    except ImportError:
+        scripts = Path(__file__).resolve().parents[4] / "scripts"
+        scripts_str = str(scripts)
+        if scripts.is_dir() and scripts_str not in sys.path:
+            sys.path.insert(0, scripts_str)
+        from llm_api import chat_completion
+        return chat_completion
+
+
 class GPTPlayer(Player):
     def __init__(self,
                  config,
@@ -190,13 +248,17 @@ class GPTPlayer(Player):
                  reason_algo="",
                  save_replay_dir="",
                  account_configuration=None,
-                 server_configuration=None):
+                 server_configuration=None,
+                 ping_interval: Optional[float] = 20.0,
+                 ping_timeout: Optional[float] = 20.0):
 
         super().__init__(battle_format=config.battle_format,
                          team=None,
                          save_replays=save_replay_dir,
                          account_configuration=account_configuration,
-                         server_configuration=server_configuration)
+                         server_configuration=server_configuration,
+                         ping_interval=ping_interval,
+                         ping_timeout=ping_timeout)
 
         self._reward_buffer: Dict[AbstractBattle, float] = {}
         self._battle_last_action : Dict[AbstractBattle, Dict] = {}
@@ -225,6 +287,10 @@ class GPTPlayer(Player):
         self.last_step = "" # force switch, active switch, active action
         self.last_state_prompt = ""
         self.last_action = ""
+        # Per-instance prompt template cache: avoids re-reading template files
+        # from disk on every turn (gen_with_io / gen_with_cot etc. read them
+        # once per battle turn otherwise).
+        self._prompt_template_cache: Dict[str, str] = {}
 
         with open("src/data/static/moves/moves_effect.json", "r") as f:
             self.move_effect = json.load(f)
@@ -248,11 +314,25 @@ class GPTPlayer(Player):
         else:
             self.system_prompt_text = DEFAULT_BATTLE_SYSTEM_PROMPT
 
+    def _llm_failed_fallback(self, battle: AbstractBattle) -> Optional[BattleOrder]:
+        """When LLM parse/API fails; subclasses may return None to use another fallback."""
+        return self.choose_max_damage_move(battle)
+
     def _prompt_file(self, name: str) -> str:
         """Thesis numeric prompts: src/prompt/. Paper replication: src/prompt/paper_legacy/."""
         if getattr(self.config, "action_format", "numeric") == "paper_legacy":
             return os.path.join("src", "prompt", "paper_legacy", name)
         return os.path.join("src", "prompt", name)
+
+    def _read_prompt_template(self, name: str) -> str:
+        """Read a prompt template file once and cache it for the player's lifetime."""
+        cached = self._prompt_template_cache.get(name)
+        if cached is not None:
+            return cached
+        path = self._prompt_file(name)
+        template = _cached_read_prompt(path)
+        self._prompt_template_cache[name] = template
+        return template
 
     def _constraint_legacy_action(self, battle: AbstractBattle, *, cot: bool) -> str:
         if cot:
@@ -276,41 +356,62 @@ class GPTPlayer(Player):
             '{"move":"<move_name>"} or {"switch":"<switch_pokemon_name>"}\n'
         )
 
-    def chatgpt(self, user_prompt, model, temperature=0.7, json_format=False, seed=None, stop=[], max_tokens=200) -> str:
-        client = OpenAI(api_key=self.api_key)
-        sys_prompt = getattr(self, "system_prompt_text", SYSTEM_PROMPT)
-        if json_format:
-            response = client.chat.completions.create(
-                response_format={"type": "json_object"},
-                model=model,
-                messages=[
-                    {"role": "system", "content": sys_prompt},
-                    {"role": "user", "content": user_prompt}
-                ],
-                temperature=temperature,
-                stream=False,
-                # seed=seed,
-                stop=stop,
-                max_tokens=max_tokens
-            )
-        else:
-            response = client.chat.completions.create(
-                model=model,
-                messages=[
-                    {"role": "system", "content": sys_prompt},
-                    {"role": "user", "content": user_prompt}
-                ],
-                temperature=temperature,
-                stream=False,
-                # seed=seed,
-                max_tokens=max_tokens,
-                stop=stop
-            )
-        outputs = response.choices[0].message.content
-        # log completion tokens
-        self.completion_tokens += response.usage.completion_tokens
-        self.prompt_tokens += response.usage.prompt_tokens
+    def _llm_max_tokens(self) -> Optional[int]:
+        """Optional output cap from config/env; None means no max_tokens sent to the API."""
+        raw = getattr(self.config, "max_output_length", None)
+        if raw is None:
+            env = os.environ.get("POKELLMON_MAX_OUTPUT_LENGTH", "").strip()
+            if not env:
+                return None
+            raw = env
+        try:
+            n = int(raw)
+            return n if n > 0 else None
+        except (TypeError, ValueError):
+            return None
 
+    def _llm_max_attempts(self) -> int:
+        """Per-turn LLM parse/API tries (1 = no retry). Config or POKELLMON_LLM_MAX_ATTEMPTS."""
+        raw = getattr(self.config, "llm_max_attempts", None)
+        if raw is None:
+            env = os.environ.get("POKELLMON_LLM_MAX_ATTEMPTS", "").strip()
+            if not env:
+                return 1
+            raw = env
+        try:
+            return max(1, int(raw))
+        except (TypeError, ValueError):
+            return 1
+
+    def chatgpt(
+        self,
+        user_prompt,
+        model,
+        temperature=0.7,
+        json_format=False,
+        seed=None,
+        stop=None,
+        max_tokens=None,
+    ) -> str:
+        if stop is None:
+            stop = []
+        chat_completion = _ensure_llm_api()
+        sys_prompt = getattr(self, "system_prompt_text", SYSTEM_PROMPT)
+        limit = max_tokens if max_tokens is not None else self._llm_max_tokens()
+        outputs, usage = chat_completion(
+            model=model,
+            user_prompt=user_prompt,
+            system_prompt=sys_prompt,
+            api_key=self.api_key,
+            temperature=temperature,
+            json_format=json_format,
+            stop=stop or None,
+            max_tokens=limit,
+            cap_battle_output=(limit is not None),
+        )
+        if usage:
+            self.completion_tokens += usage.completion_tokens
+            self.prompt_tokens += usage.prompt_tokens
         return outputs
 
     def _estimate_matchup(self, mon: Pokemon, opponent: Pokemon):
@@ -398,6 +499,23 @@ class GPTPlayer(Player):
         opponent_status = battle.opponent_active_pokemon.status
         # opponent_is_dynamax = battle.opponent_active_pokemon.is_dynamaxed
 
+        def _safe_stat(stats: dict, key: str) -> int:
+            value = stats.get(key)
+            if value is None:
+                return 0
+            return int(value)
+
+        def _effective_stat(stats: dict, boosts: dict, key: str) -> int:
+            return round(_safe_stat(stats, key) * self.boost_multiplier(key, boosts[key]))
+
+        def _format_stat(stats: dict, boosts: dict, key: str, label: str, *, suffix: str = ",") -> str:
+            base_value = stats.get(key)
+            if base_value is None:
+                return f"{label}:?{suffix}"
+            if boosts[key] == 0:
+                return f"{label}:{base_value}{suffix}"
+            return f"{label}:{_effective_stat(stats, boosts, key)}({boosts[key]} stage){suffix}"
+
         # Type information
         opponent_type = ""
 
@@ -417,11 +535,11 @@ class GPTPlayer(Player):
                 (f" Opponent's known pokemon off the field:{opponent_unfaint_inactive_pokemons}\n" if len(opponent_unfaint_inactive_pokemons) else "\n") +
                 f"Opponent current pokemon:{battle.opponent_active_pokemon.species}:Type:{opponent_type},HP:{opponent_hp_fraction}%," +
                 (f"Status:{self.check_status(opponent_status)}," if self.check_status(opponent_status) else "") +
-                (f"Atk:{opponent_stats['atk']}," if opponent_boosts['atk']==0 else f"Atk:{round(opponent_stats['atk'] * self.boost_multiplier('atk', opponent_boosts['atk']))}({opponent_boosts['atk']} stage),") +
-                (f"Def:{opponent_stats['def']}," if opponent_boosts['def']==0 else f"Def:{round(opponent_stats['def'] * self.boost_multiplier('def', opponent_boosts['def']))}({opponent_boosts['def']} stage),") +
-                (f"Spa:{opponent_stats['spa']}," if opponent_boosts['spa']==0 else f"Spa:{round(opponent_stats['spa'] * self.boost_multiplier('spa', opponent_boosts['spa']))}({opponent_boosts['spa']} stage),") +
-                (f"Spd:{opponent_stats['spd']}," if opponent_boosts['spd']==0 else f"Spd:{round(opponent_stats['spd'] * self.boost_multiplier('spd', opponent_boosts['spd']))}({opponent_boosts['spd']} stage),") +
-                (f"Spe:{opponent_stats['spe']}" if opponent_boosts['spe'] == 0 else f"Spe:{round(opponent_stats['spe'] * self.boost_multiplier('spe', opponent_boosts['spe']))}({opponent_boosts['spe']} stage)")
+                _format_stat(opponent_stats, opponent_boosts, "atk", "Atk") +
+                _format_stat(opponent_stats, opponent_boosts, "def", "Def") +
+                _format_stat(opponent_stats, opponent_boosts, "spa", "Spa") +
+                _format_stat(opponent_stats, opponent_boosts, "spd", "Spd") +
+                _format_stat(opponent_stats, opponent_boosts, "spe", "Spe", suffix="")
         )
 
         team_move_type = []
@@ -467,11 +585,11 @@ class GPTPlayer(Player):
         active_pokemon_prompt = (
             f"Your current pokemon:{battle.active_pokemon.species},Type:{active_type},HP:{active_hp_fraction}%," +
             (f"Status:{self.check_status(active_status)}," if self.check_status(active_status) else "" ) +
-            (f"Atk:{active_stats['atk']}," if active_boosts['atk'] == 0 else f"Atk:{round(active_stats['atk'] * self.boost_multiplier('atk', active_boosts['atk']))}({active_boosts['atk']} stage),") +
-            (f"Def:{active_stats['def']}," if active_boosts['def'] == 0 else f"Def:{round(active_stats['def'] * self.boost_multiplier('def', active_boosts['def']))}({active_boosts['def']} stage),") +
-            (f"Spa:{active_stats['spa']}," if active_boosts['spa'] == 0 else f"Spa:{round(active_stats['spa'] * self.boost_multiplier('spa', active_boosts['spa']))}({active_boosts['spa']} stage),") +
-            (f"Spd:{active_stats['spd']}," if active_boosts['spd'] == 0 else f"Spd:{round(active_stats['spd'] * self.boost_multiplier('spd', active_boosts['spd']))}({active_boosts['spd']} stage),") +
-            (f"Spe:{active_stats['spe']}" if active_boosts['spe']==0 else f"Spe:{round(active_stats['spe']*self.boost_multiplier('spe', active_boosts['spe']))}({active_boosts['spe']} stage)")
+            _format_stat(active_stats, active_boosts, "atk", "Atk") +
+            _format_stat(active_stats, active_boosts, "def", "Def") +
+            _format_stat(active_stats, active_boosts, "spa", "Spa") +
+            _format_stat(active_stats, active_boosts, "spd", "Spd") +
+            _format_stat(active_stats, active_boosts, "spe", "Spe", suffix="")
         )
 
         side_condition_list = []
@@ -506,13 +624,13 @@ class GPTPlayer(Player):
         for i, move in enumerate(battle.available_moves):
 
             if move.category.name == "SPECIAL":
-                active_spa = active_stats["spa"] * self.boost_multiplier("spa", active_boosts["spa"])
-                opponent_spd = opponent_stats["spd"] * self.boost_multiplier("spd", active_boosts["spd"])
+                active_spa = _effective_stat(active_stats, active_boosts, "spa")
+                opponent_spd = max(_effective_stat(opponent_stats, opponent_boosts, "spd"), 1)
                 power = round(active_spa / opponent_spd * move.base_power)
                 move_category = move.category.name.capitalize()
             elif move.category.name == "PHYSICAL":
-                active_atk = active_stats["atk"] * self.boost_multiplier("atk", active_boosts["atk"])
-                opponent_def = opponent_stats["def"] * self.boost_multiplier("def", active_boosts["def"])
+                active_atk = _effective_stat(active_stats, active_boosts, "atk")
+                opponent_def = max(_effective_stat(opponent_stats, opponent_boosts, "def"), 1)
                 power = round(active_atk / opponent_def * move.base_power)
                 move_category = move.category.name.capitalize()
             else:
@@ -940,35 +1058,35 @@ class GPTPlayer(Player):
 
         if battle.force_switch:
             if self.config.n_shot == 1:
-                with open(self._prompt_file("normal_forced_switch_1shot"), "r") as f:
-                    template = f.read()
+                template = self._read_prompt_template("normal_forced_switch_1shot")
             elif self.config.n_shot == 3:
-                with open(self._prompt_file("normal_forced_switch_3shot"), "r") as f:
-                    template = f.read()
+                template = self._read_prompt_template("normal_forced_switch_3shot")
             else: # n_shot = 0
                 template = "[INPUT]"
         else:
             if self.config.n_shot == 1:
-                with open(self._prompt_file("normal_act_1shot"), "r") as f:
-                    template = f.read()
+                template = self._read_prompt_template("normal_act_1shot")
             elif self.config.n_shot == 3:
-                with open(self._prompt_file("normal_act_3shot"), "r") as f:
-                    template = f.read()
+                template = self._read_prompt_template("normal_act_3shot")
             else:
                 template = "[INPUT]"
 
         state_prompt = template.replace("[INPUT]", state_prompt) + constraint_prompt
 
         next_action = None
-        for attempt in range(2):
+        max_attempts = self._llm_max_attempts()
+        api_retry = 0
+        attempt = 0
+        llm_output = None
+        while next_action is None:
             try:
                 llm_output = self.chatgpt(user_prompt=state_prompt,
                                           model=self.backend,
                                           temperature=self.temperature,
-                                          max_tokens=self.config.max_output_length,
+                                          max_tokens=self._llm_max_tokens(),
                                           json_format=True)
                 next_action, _ = self.parse(llm_output, battle)
-                suffix = "" if attempt == 0 else " (2nd try)"
+                suffix = "" if attempt == 0 else f" (try {attempt + 1})"
                 print(f"LLM output{suffix}:", llm_output)
                 if self.save_replay_dir:
                     with open(f"{self.save_replay_dir}/output.jsonl", "a") as f:
@@ -979,14 +1097,31 @@ class GPTPlayer(Player):
                                             "llm_output": llm_output,
                                             "battle_tag": battle.battle_tag
                                             }) + "\n")
-                break
             except Exception as e:
-                if attempt == 0:
-                    print(f"LLM parse/API attempt 1 failed: {type(e).__name__}: {e}")
-                continue
+                # API 层瞬时错误（429/5xx/连接/超时）：短退避重试，不消耗解析尝试次数
+                if _is_api_level_error(e) and api_retry < len(_API_RETRY_DELAYS):
+                    delay = _API_RETRY_DELAYS[api_retry] * (0.7 + 0.6 * random.random())
+                    api_retry += 1
+                    print(
+                        f"LLM API transient error; retry {api_retry}/{len(_API_RETRY_DELAYS)} "
+                        f"in {delay:.0f}s: {type(e).__name__}: {e}"
+                    )
+                    time.sleep(delay)
+                    continue
+                # 内容层错误（解析失败）或永久性 API 错误（4xx）：不重试，直接 fallback
+                attempt += 1
+                avail_m = [mv.id for mv in getattr(battle, "available_moves", [])]
+                avail_s = [pk.species for pk in getattr(battle, "available_switches", [])]
+                print(
+                    f"LLM parse/API attempt {attempt} failed: {type(e).__name__}: {e} | "
+                    f"turn={getattr(battle, 'turn', '?')} force_switch={getattr(battle, 'force_switch', '?')} "
+                    f"llm_chose={llm_output!r} avail_moves={avail_m} avail_switches={avail_s}"
+                )
+                if attempt >= max_attempts:
+                    break
         if next_action is None:
             self.except_cnt += 1
-            next_action = self.choose_max_damage_move(battle)
+            next_action = self._llm_failed_fallback(battle)
         self.total_cnt += 1
         return next_action
 
@@ -1000,27 +1135,23 @@ class GPTPlayer(Player):
         template = "[INPUT]"
         if battle.force_switch:
             if self.config.n_shot == 1:
-                with open(self._prompt_file("cot_forced_switch_1shot"), "r") as f:
-                    template = f.read()
+                template = self._read_prompt_template("cot_forced_switch_1shot")
             elif self.config.n_shot == 3:
-                with open(self._prompt_file("cot_forced_switch_3shot"), "r") as f:
-                    template = f.read()
+                template = self._read_prompt_template("cot_forced_switch_3shot")
         else:
             if self.config.n_shot == 1:
-                with open(self._prompt_file("cot_act_1shot"), "r") as f:
-                    template = f.read()
+                template = self._read_prompt_template("cot_act_1shot")
             elif self.config.n_shot == 3:
-                with open(self._prompt_file("cot_act_3shot"), "r") as f:
-                    template = f.read()
+                template = self._read_prompt_template("cot_act_3shot")
 
         state_prompt = template.replace("[INPUT]", state_prompt) + constraint_prompt
         next_action = None
-        for i in range(2):
+        for i in range(self._llm_max_attempts()):
             try:
                 llm_output = self.chatgpt(user_prompt=state_prompt,
                                           model=self.backend,
                                           temperature=self.temperature,
-                                          max_tokens=self.config.max_output_length,
+                                          max_tokens=self._llm_max_tokens(),
                                           json_format=True)
                 print("LLM output:", llm_output)
                 next_action, thought = self.parse(llm_output, battle)
@@ -1036,10 +1167,11 @@ class GPTPlayer(Player):
                                             }) + "\n")
                 break
             except Exception as e:
+                print(f"LLM parse/API (cot) failed: {type(e).__name__}: {e}")
                 continue
         if next_action is None:
             self.except_cnt += 1
-            next_action = self.choose_max_damage_move(battle)
+            next_action = self._llm_failed_fallback(battle)
             # self.last_thought = ""
         self.total_cnt += 1
         return next_action
@@ -1052,20 +1184,14 @@ class GPTPlayer(Player):
             constraint_prompt = self._constraint_numeric_action(battle, cot=True)
 
         if battle.force_switch:
-            with open(self._prompt_file("sc_forced_switch_1shot_1"), "r") as f:
-                template_1 = f.read()
-            with open(self._prompt_file("sc_forced_switch_1shot_2"), "r") as f:
-                template_2 = f.read()
-            with open(self._prompt_file("sc_forced_switch_1shot_3"), "r") as f:
-                template_3 = f.read()
+            template_1 = self._read_prompt_template("sc_forced_switch_1shot_1")
+            template_2 = self._read_prompt_template("sc_forced_switch_1shot_2")
+            template_3 = self._read_prompt_template("sc_forced_switch_1shot_3")
 
         else:
-            with open(self._prompt_file("sc_act_1shot_1"), "r") as f:
-                template_1 = f.read()
-            with open(self._prompt_file("sc_act_1shot_2"), "r") as f:
-                template_2 = f.read()
-            with open(self._prompt_file("sc_act_1shot_3"), "r") as f:
-                template_3 = f.read()
+            template_1 = self._read_prompt_template("sc_act_1shot_1")
+            template_2 = self._read_prompt_template("sc_act_1shot_2")
+            template_3 = self._read_prompt_template("sc_act_1shot_3")
 
         # shuffle three templates
         templates = [template_1, template_2, template_3]
@@ -1076,12 +1202,12 @@ class GPTPlayer(Player):
 
         next_action1 = None
         next_action2 = None
-        for i in range(2):
+        for i in range(self._llm_max_attempts()):
             try:
                 llm_output1 = self.chatgpt(user_prompt=state_prompt_1,
                                            model=self.backend,
                                            temperature=self.temperature,
-                                           max_tokens=self.config.max_output_length,
+                                           max_tokens=self._llm_max_tokens(),
                                            json_format=True)
                 print("llm_output1:", llm_output1)
                 next_action1, _ = self.parse(llm_output1, battle)
@@ -1089,12 +1215,12 @@ class GPTPlayer(Player):
             except:
                 continue
 
-        for i in range(2):
+        for i in range(self._llm_max_attempts()):
             try:
                 llm_output2 = self.chatgpt(user_prompt=state_prompt_2,
                                            model=self.backend,
                                            temperature=self.temperature,
-                                           max_tokens=self.config.max_output_length,
+                                           max_tokens=self._llm_max_tokens(),
                                            json_format=True)
                 print("llm_output2:", llm_output2)
                 next_action2, _ = self.parse(llm_output2, battle)
@@ -1115,12 +1241,12 @@ class GPTPlayer(Player):
                 return next_action1
             else:
                 next_action3 = None
-                for i in range(2):
+                for i in range(self._llm_max_attempts()):
                     try:
                         llm_output3 = self.chatgpt(user_prompt=state_prompt_3,
                                                    model=self.backend,
                                                    temperature=self.temperature,
-                                                   max_tokens=self.config.max_output_length,
+                                                   max_tokens=self._llm_max_tokens(),
                                                    json_format=True)
                         print("llm_output3:", llm_output3)
                         next_action3, _ = self.parse(llm_output3, battle)
@@ -1142,33 +1268,29 @@ class GPTPlayer(Player):
                 else:
                     self.total_cnt += 1
                     return next_action1
-        next_action = self.choose_max_damage_move(battle)
+        next_action = self._llm_failed_fallback(battle)
         self.total_cnt += 1
         return next_action
     def gen_with_tot(self, battle: AbstractBattle, state_prompt):
 
         if battle.force_switch:
-            with open(self._prompt_file("tot_forced_switch_step1_1shot"), "r") as f:
-                step1_template = f.read()
-            with open(self._prompt_file("tot_forced_switch_step2_1shot"), "r") as f:
-                step2_template = f.read()
+            step1_template = self._read_prompt_template("tot_forced_switch_step1_1shot")
+            step2_template = self._read_prompt_template("tot_forced_switch_step2_1shot")
         else:
-            with open(self._prompt_file("tot_act_step1_1shot"), "r") as f:
-                step1_template = f.read()
-            with open(self._prompt_file("tot_act_step2_1shot"), "r") as f:
-                step2_template = f.read()
+            step1_template = self._read_prompt_template("tot_act_step1_1shot")
+            step2_template = self._read_prompt_template("tot_act_step2_1shot")
 
         # Step one: propose solution
         state_step1_prompt = step1_template.replace("[INPUT]", state_prompt)
 
         proposal = ""
         next_action = None
-        for i in range(2):
+        for i in range(self._llm_max_attempts()):
             try:
                 proposal = self.chatgpt(user_prompt=state_step1_prompt,
                                        model=self.backend,
                                        temperature=self.temperature,
-                                       max_tokens=self.config.max_output_length,
+                                           max_tokens=self._llm_max_tokens(),
                                        json_format=True)
                 print("Phase 1 output:", proposal)
                 break
@@ -1178,17 +1300,20 @@ class GPTPlayer(Player):
         # Separate the llm_output without parse.
         if proposal == "":
             self.except_cnt += 1
-            return self.choose_max_damage_move(battle)
+            fb = self._llm_failed_fallback(battle)
+            if fb is None:
+                raise ValueError("LLM failed and no fallback action")
+            return fb
 
         # Step 2: Evaluation and Critique
         state_step2_prompt = step2_template.replace("[INPUT]", state_prompt).replace("[PROPOSAL]", proposal)
 
-        for i in range(2):
+        for i in range(self._llm_max_attempts()):
             try:
                 llm_output2 = self.chatgpt(user_prompt=state_step2_prompt,
                                            model=self.backend,
                                            temperature=self.temperature,
-                                           max_tokens=self.config.max_output_length,
+                                           max_tokens=self._llm_max_tokens(),
                                            json_format=True)
 
                 print("Phase 2 output:", llm_output2)
@@ -1204,11 +1329,12 @@ class GPTPlayer(Player):
                                         }) + "\n")
                 break
             except Exception as e:
+                print(f"LLM parse/API (sc_cot) failed: {type(e).__name__}: {e}")
                 continue
 
         if next_action is None:
             self.except_cnt += 1
-            next_action = self.choose_max_damage_move(battle)
+            next_action = self._llm_failed_fallback(battle)
         self.total_cnt += 1
         return next_action
 
@@ -1219,8 +1345,7 @@ class GPTPlayer(Player):
         # if the last step is active switch, then use switch template
 
         if self.last_step not in ["", "force_switch"]:
-            with open(self._prompt_file("reflexion"), "r") as f:
-                reflexion_template = f.read()
+            reflexion_template = self._read_prompt_template("reflexion")
 
             last_outcome = battle.battle_msg_history.split("[sep]")[-2].replace("p2a: ", "").replace("p1a:", "opposing").replace("Player2", "You").replace("Player1", "Opponent")
 
@@ -1236,12 +1361,12 @@ class GPTPlayer(Player):
             )
             print("=+=+=+=+=+=+=+=+=+=+=+=+=")
             print(reflexion_prompt)
-            for i in range(2):
+            for i in range(self._llm_max_attempts()):
                 try:
                     reflexion = self.chatgpt(user_prompt=reflexion_prompt,
                                              model=self.backend,
                                              temperature=self.temperature,
-                                             max_tokens=self.config.max_output_length,
+                                             max_tokens=self._llm_max_tokens(),
                                              json_format=True)
                     json_start = reflexion.find('{')
                     json_end = reflexion.find('}') + 1  # find the first }
@@ -1250,6 +1375,7 @@ class GPTPlayer(Player):
                     print("Refection:", reflexion)
                     break
                 except Exception as e:
+                    print(f"LLM parse/API (reflexion gen) failed: {type(e).__name__}: {e}")
                     continue
 
             if reflexion == "":
@@ -1276,12 +1402,12 @@ class GPTPlayer(Player):
             self.system_prompt_text = DEFAULT_BATTLE_SYSTEM_PROMPT
         print("=+=+=+=+=+=+=+=+=+=+=+=+=")
         print(all_state_prompt)
-        for i in range(2):
+        for i in range(self._llm_max_attempts()):
             try:
                 llm_output = self.chatgpt(user_prompt=all_state_prompt,
                                            model=self.backend,
                                            temperature=self.temperature,
-                                           max_tokens=100,
+                                           max_tokens=self._llm_max_tokens(),
                                            json_format=True)
 
                 print("LLM output:", llm_output)
@@ -1298,13 +1424,14 @@ class GPTPlayer(Player):
                                         }) + "\n")
                 break
             except Exception as e:
+                print(f"LLM parse/API (reflexion) failed: {type(e).__name__}: {e}")
                 continue
 
         self.last_state_prompt = state_prompt
 
         if next_action is None:
             self.except_cnt += 1
-            next_action = self.choose_max_damage_move(battle)
+            next_action = self._llm_failed_fallback(battle)
         self.total_cnt += 1
 
         action = next_action.message.split(" ")[1]
@@ -1313,7 +1440,13 @@ class GPTPlayer(Player):
 
         return next_action
 
-    def choose_move(self, battle: AbstractBattle):
+    async def choose_move(self, battle: AbstractBattle):
+        loop = asyncio.get_running_loop()
+        return await loop.run_in_executor(
+            _get_choose_move_thread_pool(), self._choose_move_sync, battle
+        )
+
+    def _choose_move_sync(self, battle: AbstractBattle):
 
         # state_prompt = self.state_translate(battle)
         # return self.choose_random_move(battle)
@@ -1337,19 +1470,15 @@ class GPTPlayer(Player):
             next_action = self.gen_with_io(battle, state_prompt)
 
         elif self.reason_algo == "cot":
-            self.config.max_output_length = 500
             next_action = self.gen_with_cot(battle, state_prompt)
 
         elif self.reason_algo == "sc":
-            self.config.max_output_length = 500
             next_action = self.gen_with_sc_cot(battle, state_prompt)
 
         elif self.reason_algo == "tot":
-            self.config.max_output_length = 500
             next_action = self.gen_with_tot(battle, state_prompt)
 
         elif self.reason_algo == "reflexion":
-            self.config.max_output_length = 500
             next_action = self.gen_with_reflexion(battle, state_prompt)
 
         else:

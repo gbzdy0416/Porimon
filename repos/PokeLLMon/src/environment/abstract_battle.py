@@ -1,4 +1,5 @@
 import os
+import re
 from abc import ABC, abstractmethod
 from logging import Logger
 from typing import Any, Dict, List, Optional, Set, Tuple, Union
@@ -406,14 +407,23 @@ class AbstractBattle(ABC):
             if split_message[-1].startswith("[spread]"):
                 split_message = split_message[:-1]
 
-            if split_message[-1] in {"[from]lockedmove", "[from]Pursuit", "[zeffect]"}:
+            # Showdown may send "[from] lockedmove" (with space) or "[from]lockedmove".
+            if split_message[-1].replace(" ", "") in {
+                "[from]lockedmove",
+                "[from]Pursuit",
+                "[zeffect]",
+            }:
                 split_message = split_message[:-1]
 
             if split_message[-1].startswith("[anim]"):
                 split_message = split_message[:-1]
 
-            if split_message[-1].startswith("[from]move: "):
-                override_move = split_message.pop()[12:]
+            # Showdown may send "[from]move: X" or "[from] move: X" (with a
+            # space after "[from]") - both variants show up in practice.
+            _from_move_match = re.match(r"^\[from\]\s*move:\s*(.+)$", split_message[-1])
+            if _from_move_match:
+                split_message.pop()
+                override_move = _from_move_match.group(1)
 
                 if override_move == "Sleep Talk":
                     # Sleep talk was used, but also reveals another move
@@ -433,8 +443,11 @@ class AbstractBattle(ABC):
             if split_message[-1] == "null":
                 split_message = split_message[:-1]
 
-            if split_message[-1].startswith("[from]ability: "):
-                revealed_ability = split_message.pop()[15:]
+            # Same space-after-"[from]" inconsistency as the move case above.
+            _from_ability_match = re.match(r"^\[from\]\s*ability:\s*(.+)$", split_message[-1])
+            if _from_ability_match:
+                split_message.pop()
+                revealed_ability = _from_ability_match.group(1)
                 pokemon = split_message[2]
                 self.get_pokemon(pokemon).ability = revealed_ability
 
@@ -676,14 +689,22 @@ class AbstractBattle(ABC):
                 self._anybody_inactive = False
                 self._reconnected = True
         elif split_message[1] == "player":
-            if len(split_message) == 6:
-                player, username, avatar, rating = split_message[2:6]
+            # Showdown may emit short player updates like: ["", "player", "p2", ""]
+            # during reconnect/handshake. Treat missing username/avatar/rating as
+            # transient metadata and skip instead of aborting message parsing.
+            if len(split_message) >= 4:
+                player = split_message[2]
+                username = split_message[3]
+                avatar = split_message[4] if len(split_message) > 4 else ""
+                rating = split_message[5] if len(split_message) > 5 else ""
             else:
                 if not self._anybody_inactive:
                     if self._reconnected:
                         self._reconnected = False
                     else:
                         raise RuntimeError(f"Invalid player message: {split_message}")
+                return
+            if not username:
                 return
             if username == self._player_username:
                 self._player_role = player
@@ -751,6 +772,9 @@ class AbstractBattle(ABC):
             if pokemon.terastallized:
                 if pokemon in set(self.opponent_team.values()):
                     self._opponent_can_terrastallize = False
+        elif split_message[1] in ("sentchoice", "request", "title"):
+    # informational / metadata; no battle-state effect
+            return
         else:
             raise NotImplementedError(split_message)
 

@@ -1,0 +1,7 @@
+variant,estimate,ci95_lo,ci95_hi
+ICC(1),0.5835,0.5387,0.6217
+ICC(A,1) two-way random, absolute,0.5850,0.5408,0.6231
+ICC(C,1) two-way mixed, consistency (ICC(3,1)),0.6072,0.5633,0.6462
+ICC(1k),0.9334,0.9211,0.9426
+ICC(A,k) two-way random, absolute,0.9338,0.9217,0.9430
+ICC(C,k) two-way mixed, consistency (ICC(3,k)),0.9392,0.9281,0.9481

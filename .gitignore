@@ -1,17 +1,49 @@
+# Python environments and generated caches
 .venv/
+venv/
 __pycache__/
-*.pyc
+*.py[cod]
 .pytest_cache/
-.battle_log/
+.mypy_cache/
+.ruff_cache/
+*.egg-info/
+.coverage
+htmlcov/
 
-# secrets (never commit API keys)
+# Local credentials (keep example configuration files)
 .env
 .env.*
 !.env.example
+configs/*.env
+!configs/*.env.example
 
-# IDE / OS
+# Local battle outputs, memory stores and generated databases
+.battle_log/
+battle_log/
+/data/rag/
+/data/*.sqlite
+/data/*.sqlite-*
+/data/*.db
+/data/*.db-*
+/repos/PokeLLMon/outputs/
+/repos/PokeLLMon/multirun/
+
+# Third-party dependencies and generated server files
+node_modules/
+/repos/pokemon-showdown/dist/
+/repos/pokemon-showdown/logs/
+/repos/pokemon-showdown/.eslintcache*
+# Showdown's nested .gitignore handles its private config files.
+
+# Local model weights
+*.gguf
+
+# Local source backups and one-off root npm lockfile
+*.bak
+*.bak-*
+/package-lock.json
+
+# Editors and operating systems
 .DS_Store
 .idea/
-
-# large local artifacts (adjust if you want these in git)
-*.gguf
+.vscode/

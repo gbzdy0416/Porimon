@@ -1,4 +1,4 @@
-# Conda env for local LLM + PokeLLMon GPT path (no PyTorch).
+# Conda env for PokeLLMon GPT + thesis scripts (commercial API; no PyTorch in base env).
 # From project root:
 #   conda env create -f environment.yml
 #   conda activate thesisproject

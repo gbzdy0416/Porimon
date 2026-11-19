@@ -608,6 +608,36 @@ class Player(ABC):
                     "[Invalid choice] Can't move: You can only Terastallize once per battle."
                 ):
                     await self._handle_battle_request(battle, maybe_default_order=True)
+                elif split_message[2].startswith(
+                    "[Invalid choice] There's nothing to choose"
+                ):
+                    # Can happen after reconnect / duplicate challenge handling when a
+                    # stale order is sent outside an active request window.
+                    # Ignore this transient instead of escalating to CRITICAL spam.
+                    battle.move_on_next_request = True
+                elif split_message[2].startswith(
+                    "[Invalid choice] Can't move: You need a switch response"
+                ):
+                    # We sent a move but the server now expects a switch (e.g. our
+                    # active fainted between request and response). Re-resolve via
+                    # default order on the next request rather than crash-logging.
+                    await self._handle_battle_request(battle, maybe_default_order=True)
+                elif split_message[2].startswith(
+                    "[Invalid choice] Can't move: You need a"
+                ) and "response" in split_message[2]:
+                    # Generic catch-all for any "You need a <X> response" variant
+                    # Showdown might add in the future.
+                    await self._handle_battle_request(battle, maybe_default_order=True)
+                elif "Dynamax" in split_message[2] and (
+                    "Can't move" in split_message[2]
+                    or "can't Dynamax" in split_message[2]
+                ):
+                    if hasattr(battle, "_can_dynamax"):
+                        if isinstance(battle._can_dynamax, list):
+                            battle._can_dynamax = [False] * len(battle._can_dynamax)
+                        else:
+                            battle._can_dynamax = False
+                    await self._handle_battle_request(battle, maybe_default_order=True)
                 else:
                     self.logger.critical("Unexpected error message: %s", split_message)
             elif split_message[1] == "turn":
@@ -691,8 +721,6 @@ class Player(ABC):
         if packed_team is None:
             packed_team = self.next_team
 
-        import logging
-        logging.warning("AAAHHH in accept_challenges")
         await handle_threaded_coroutines(
             self._accept_challenges(opponent, n_challenges, packed_team)
         )
@@ -703,8 +731,6 @@ class Player(ABC):
         n_challenges: int,
         packed_team: Optional[str],
     ):
-        import logging
-        logging.warning("AAAHHH in _accept_challenges")
         if opponent:
             if isinstance(opponent, list):
                 opponent = [to_id_str(o) for o in opponent]
@@ -805,7 +831,7 @@ class Player(ABC):
                         ]
                     )
 
-                if can_dynamax:
+                if can_dynamax and not self._dynamax_disable:
                     orders.extend(
                         [
                             BattleOrder(move, move_target=target, dynamax=True)
@@ -846,7 +872,7 @@ class Player(ABC):
                 [BattleOrder(move, mega=True) for move in battle.available_moves]
             )
 
-        if battle.can_dynamax:
+        if battle.can_dynamax and not self._dynamax_disable:
             available_orders.extend(
                 [BattleOrder(move, dynamax=True) for move in battle.available_moves]
             )

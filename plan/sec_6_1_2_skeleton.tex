@@ -1,0 +1,55 @@
+% §6.1.2 Exploratory Analysis — 实验设计骨架（结果留空待官方 API 数据）
+% 中文注释是给你自己的写作提示，定稿前删掉
+
+\subsubsection{Exploratory Analysis: Dissecting Game Information Retrieval}
+\label{sec:exploratory}
+
+% 【第一段：动机】写清三件事的来龙去脉：
+% 1) §5.3 的观察：lt0_v 优于 lt0（p≈0.028）——"扩展信息有害"
+% 2) 但该结果是在[原始实现]下得到的；修正实现后需要重新检验
+%    （措辞注意：不用细讲 bug，说"the initial implementation did not include
+%    the damage-range appendix due to a configuration defect"一句带过即可）
+% 3) 更本质的问题：Extended 比 Regular 多了三类信息（特性描述、道具描述、
+%    伤害计算附录），混在一起无法归因——到底是哪类信息在起作用？
+%    这驱动我们设计 Extension-only 配置来做分解。
+%
+% To investigate ..., we introduce a third retrieval configuration, ...
+
+% 【第二段：三档配置定义】（与 Table 4.1 呼应，这里用文字复述一遍语义）
+% - Regular: PokéLLMon 式基础检索（招式效果 + 属性克制提示）
+% - Extended: Regular + 特性/道具效果描述 + 伤害计算附录
+% - Extension-only: 只有新增部分，无基础检索
+% 对应玩家 lt0_v / lt0 / lt0_w（均无 Long-Term KAG，T=5，io 决策，
+% max-damage fallback——与 §4 主实验完全一致，一句话引用过去）
+
+% 【第三段：实验规程】
+% - 三对 round-robin matchup：lt0 vs lt0_v、lt0 vs lt0_w、lt0_v vs lt0_w
+% - 每对 500 局，共重复 X 轮（独立会话、全新随机种子）
+% - 总计 XXXX 局（占位，等官方 1500 局跑完定最终数字）
+% - 分析方法与 §4.5 相同：Bradley-Terry 拟合 + Wald 检验 + Holm 校正；
+%   误差棒为 quasi-variance 95% CI（参照玩家也有区间）
+%
+% 【第四段：稳健性对照（这是新故事点，好好写）】
+% 前几轮跑在 OpenAI 兼容的中转端点上，期间出现过大面积 5xx；
+% 我们发现服务降级会让双方玩家同时退化为 fallback 策略，
+% 从而把对局胜率压向 50%（不偏向任何一方，只抹平差异）。
+% 因此最后一轮 1500 局使用官方 OpenAI 端点重跑作为对照，
+% 并通过每局时长与决策日志校验数据有效性（fallback 率约 2%）。
+%
+% 【结果段落占位】
+% The results are summarized in Figure~\ref{fig:bt-retrieval-ablation}.
+% [待填：β 排序、Holm 后显著性、敏感性说明、设计含义]
+% 四条结论按保守度排序（见 revision_checklist_full.md B 区 §6.1.2）：
+%   1) 效应量表述（方向一致，~3pp）
+%   2) 显著性分层（主数据集 + 敏感性分析）
+%   3) lt0_w 居中
+%   4) Extended 作为默认配置安全
+
+% 图已在位：
+% \begin{figure}[htbp]
+%   \centering
+%   \includegraphics[width=0.85\linewidth]{figures/fig_bt_retrieval_ablation.pdf}
+%   \caption{[待填：说明这是三档检索信息配置的 BT 强度估计，
+%            基于 XXXX 局；误差棒为 quasi-variance 95% CI]}
+%   \label{fig:bt-retrieval-ablation}
+% \end{figure}

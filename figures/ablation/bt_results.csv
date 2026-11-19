@@ -1,0 +1,4 @@
+player,label,beta,quasi_se,ci95_lo,ci95_hi,total_wins,total_games,win_rate
+thesis_lt0,lt0 (Extended),0.2869,0.0519,0.1850,0.3887,547,1000,0.5470
+thesis_lt0_w,lt0_w (Extension-only),0.1957,0.0517,0.0945,0.2970,513,1000,0.5130
+thesis_lt0_v,lt0_v (Regular),0.0000,0.0521,-0.1022,0.1022,440,1000,0.4400

@@ -10,7 +10,7 @@ from typing import Any, List, Optional, Set
 
 import requests
 import websockets.client as ws
-from websockets.exceptions import ConnectionClosedOK
+from websockets.exceptions import ConnectionClosedError, ConnectionClosedOK
 
 from src.concurrency import (
     POKE_LOOP,
@@ -164,7 +164,16 @@ class Client:
             elif split_messages[0][1] == "popup":
                 self.logger.warning("Popup message received: %s", message)
             elif split_messages[0][1] in ["nametaken"]:
-                self.logger.critical("Error message received: %s", message)
+                reason = split_messages[0][3] if len(split_messages[0]) > 3 else ""
+                if "authentication token was invalid" in reason.lower():
+                    self.logger.critical(
+                        "Showdown login failed: %s. For local bots, start the server with "
+                        "'node pokemon-showdown start --no-security' (see scripts/start_showdown.sh). "
+                        "Also ensure no duplicate ablation process is running.",
+                        reason,
+                    )
+                else:
+                    self.logger.critical("Error message received: %s", message)
                 raise ShowdownException("Error message received: %s", message)
             elif split_messages[0][1] == "pm":
                 if len(split_messages) == 1:
@@ -208,30 +217,73 @@ class Client:
             await self.send_message(f"/avatar {avatar_id}")
 
     async def listen(self):
-        """Listen to a showdown websocket and dispatch messages to be handled."""
-        self.logger.info("Starting listening to showdown websocket")
-        try:
-            async with ws.connect(
-                self.websocket_url,
-                max_queue=None,
-                ping_interval=self._ping_interval,
-                ping_timeout=self._ping_timeout,
-            ) as websocket:
-                self.websocket = websocket
-                async for message in websocket:
-                    self.logger.info("\033[92m\033[1m<<<\033[0m %s", message)
-                    task = create_task(self._handle_message(str(message)))
-                    self._active_tasks.add(task)
-                    task.add_done_callback(self._active_tasks.discard)
+        """Listen to a showdown websocket and dispatch messages to be handled.
 
-        except ConnectionClosedOK:
-            self.logger.warning(
-                "Websocket connection with %s closed", self.websocket_url
-            )
-        except (CancelledError, RuntimeError) as e:
-            self.logger.critical("Listen interrupted by %s", e)
-        except Exception as e:
-            self.logger.exception(e)
+        Wraps the connect/receive loop in a retry to survive transient
+        TimeoutError / OSError during connection setup. Without this, a single
+        websocket open timeout (common with many parallel matchups) would
+        permanently kill this player's listener.
+        """
+        self.logger.info("Starting listening to showdown websocket")
+        max_attempts = 6
+        backoff = 2.0
+        attempt = 0
+        while True:
+            attempt += 1
+            try:
+                async with ws.connect(
+                    self.websocket_url,
+                    max_queue=None,
+                    ping_interval=self._ping_interval,
+                    ping_timeout=self._ping_timeout,
+                ) as websocket:
+                    self.websocket = websocket
+                    attempt = 0  # reset after successful connect
+                    async for message in websocket:
+                        self.logger.info("\033[92m\033[1m<<<\033[0m %s", message)
+                        task = create_task(self._handle_message(str(message)))
+                        self._active_tasks.add(task)
+                        task.add_done_callback(self._active_tasks.discard)
+                return
+            except ConnectionClosedOK:
+                self.logger.warning(
+                    "Websocket connection with %s closed", self.websocket_url
+                )
+                return
+            except (CancelledError, RuntimeError) as e:
+                self.logger.critical("Listen interrupted by %s", e)
+                return
+            except ConnectionClosedError as e:
+                # Keep running on transient disconnects (e.g. keepalive 1011 timeout)
+                # that can happen during long ablation runs with heavy LLM latency.
+                wait = backoff
+                self.logger.warning(
+                    "Websocket closed unexpectedly (%s); reconnecting in %.1fs",
+                    e,
+                    wait,
+                )
+                await asyncio.sleep(wait)
+                continue
+            except (TimeoutError, asyncio.TimeoutError, OSError) as e:
+                if attempt >= max_attempts:
+                    self.logger.error(
+                        "Websocket connect failed after %d attempts (%s); giving up",
+                        attempt,
+                        e,
+                    )
+                    return
+                wait = backoff * attempt
+                self.logger.warning(
+                    "Websocket connect failed (%s); retry %d/%d in %.1fs",
+                    e,
+                    attempt,
+                    max_attempts,
+                    wait,
+                )
+                await asyncio.sleep(wait)
+            except Exception as e:
+                self.logger.exception(e)
+                return
 
     async def log_in(self, split_message: List[str]):
         """Log the player with specified username and password.
